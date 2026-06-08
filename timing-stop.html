@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TIMING STOP — 止める</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --ink:#e9e4f5;      /* soft lilac white  */
+    --amber:#ffd27a;    /* timing accent     */
+    --dim:#8a82a8;      /* muted readout     */
+    --mono:"Space Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    background:#070b1f;
+    font-family:var(--mono);
+    color:var(--ink);
+    overflow:hidden;
+    -webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;
+    touch-action:none;
+  }
+  #stage{position:fixed;inset:0;display:grid;place-items:center}
+  canvas{display:block;touch-action:none;outline:none}
+  /* keyboard focus visible for accessibility */
+  canvas:focus-visible{box-shadow:0 0 0 2px var(--amber)}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" tabindex="0" aria-label="Timing Stop. Tap, click, or press space to freeze the moving block onto the tower."></canvas>
+</div>
+<script>
+(() => {
+  "use strict";
+ 
+  const cv = document.getElementById("c");
+  const ctx = cv.getContext("2d");
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+ 
+  // ---- viewport / DPR ------------------------------------------------------
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    cv.width = Math.round(W * DPR);
+    cv.height = Math.round(H * DPR);
+    cv.style.width = W + "px";
+    cv.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    layout();
+  }
+ 
+  // ---- layout (centered tower column) -------------------------------------
+  let colLeft, colRight, colW, BLOCK_H, groundScreenY, activeScreenY;
+  function layout() {
+    colW = Math.min(W * 0.92, 480);
+    colLeft = (W - colW) / 2;
+    colRight = colLeft + colW;
+    BLOCK_H = Math.max(22, Math.min(40, H * 0.045));
+    groundScreenY = H - Math.max(48, H * 0.10);
+    activeScreenY = H * 0.30;
+  }
+ 
+  // ---- state ---------------------------------------------------------------
+  const PERFECT_TOL = 6;          // px slack counted as a perfect freeze
+  let phase, stack, active, debris, camOffset, score, best = 0, combo;
+  let baseHue, flash, beam, shake, watch, watchFrozen;
+ 
+  function reset() {
+    phase = "ready";              // ready -> playing -> over
+    stack = [];                   // placed blocks {x,w,hue}
+    debris = [];
+    camOffset = 0;
+    score = 0;
+    combo = 0;
+    baseHue = 28;                 // amber start, ascends warm->violet
+    flash = 0; beam = 0; shake = 0;
+    watch = 0; watchFrozen = false;
+    // foundation block, centered, ~60% of column
+    const w0 = colW * 0.6;
+    stack.push({ x: colLeft + (colW - w0) / 2, w: w0, hue: baseHue });
+    spawnActive();
+  }
+ 
+  function spawnActive() {
+    const prev = stack[stack.length - 1];
+    const w = prev.w;
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    const lo = colLeft, hi = colRight - w;
+    // random start point (not always the wall) -> the first read differs each level
+    const startX = lo + Math.random() * (hi - lo);
+    // floor speed still ramps with height, but jittered per level so the
+    // oscillation period changes every block -> a fixed tap rhythm desyncs.
+    const ramp = 170 + stack.length * 6;
+    const speed = Math.max(150, Math.min(560, ramp * (0.78 + Math.random() * 0.64)));
+    baseHue = (baseHue + 14) % 360;
+    active = { x: startX, w, dir, speed, hue: baseHue };
+    watch = 0; watchFrozen = false;
+  }
+ 
+  // ---- core action: freeze the moving block -------------------------------
+  function freeze() {
+    if (phase === "ready") { phase = "playing"; return; }
+    if (phase === "over") { reset(); phase = "playing"; return; }
+    if (phase !== "playing" || !active) return;
+ 
+    const prev = stack[stack.length - 1];
+    const aL = active.x, aR = active.x + active.w;
+    const pL = prev.x,   pR = prev.x + prev.w;
+ 
+    // perfect freeze: snap, no trim, slight regrow, combo
+    if (Math.abs(aL - pL) <= PERFECT_TOL) {
+      combo++;
+      const grow = Math.min(8 + combo * 2, 20);
+      const nx = Math.max(colLeft, pL - grow / 2);
+      const nw = Math.min(prev.w + grow, colRight - nx);
+      stack.push({ x: nx, w: nw, hue: active.hue });
+      beam = 1; flash = 0.7; watchFrozen = true;
+      score++; advance(); return;
+    }
+ 
+    combo = 0;
+    const nL = Math.max(aL, pL);
+    const nR = Math.min(aR, pR);
+    const overlap = nR - nL;
+ 
+    if (overlap <= 0) {           // full miss -> the whole block tumbles, game over
+      debris.push(fallingPiece(active.x, active.w, active.hue, active.dir * 40));
+      shake = 1; gameOver(); return;
+    }
+ 
+    // trim: keep the overlap, shear off the overhang as debris
+    if (aL < nL) debris.push(fallingPiece(aL, nL - aL, active.hue, -120));
+    if (aR > nR) debris.push(fallingPiece(nR, aR - nR, active.hue, 120));
+ 
+    stack.push({ x: nL, w: overlap, hue: active.hue });
+    flash = 0.55; watchFrozen = true;
+    score++; advance();
+  }
+ 
+  function advance() {
+    if (reduceMotion) flash = Math.min(flash, 0.25);
+    // brief pause on the frozen readout, then the world starts moving again
+    setTimeout(() => { if (phase === "playing") spawnActive(); }, 90);
+  }
+ 
+  function fallingPiece(x, w, hue, vx) {
+    const topScreenY = groundScreenY - stack.length * BLOCK_H + camOffset;
+    return { x, w, y: topScreenY, vx, vy: -40, vr: (Math.random() - 0.5) * 6, rot: 0, hue, dead: false };
+  }
+ 
+  function gameOver() {
+    phase = "over";
+    best = Math.max(best, score);
+    active = null;
+  }
+ 
+  // ---- update --------------------------------------------------------------
+  let last = performance.now();
+  function update(now) {
+    let dt = (now - last) / 1000; last = now;
+    if (dt > 0.05) dt = 0.05;     // clamp after tab-switch / stalls
+ 
+    // camera eases so the active row stays near activeScreenY as the tower grows
+    const target = stack.length * BLOCK_H - (groundScreenY - activeScreenY);
+    camOffset += (Math.max(0, target) - camOffset) * Math.min(1, dt * 9);
+ 
+    if (phase === "playing" && active && !watchFrozen) {
+      active.x += active.dir * active.speed * dt;
+      const lo = colLeft, hi = colRight - active.w;
+      if (active.x < lo) { active.x = lo; active.dir = 1; }
+      else if (active.x > hi) { active.x = hi; active.dir = -1; }
+      watch += dt;                 // the stopwatch runs only while the world moves
+    }
+ 
+    for (const d of debris) {
+      d.vy += 1400 * dt;
+      d.x += d.vx * dt; d.y += d.vy * dt; d.rot += d.vr * dt;
+      if (d.y > H + 80) d.dead = true;
+    }
+    debris = debris.filter(d => !d.dead);
+ 
+    flash = Math.max(0, flash - dt * 2.4);
+    beam  = Math.max(0, beam  - dt * 1.6);
+    shake = Math.max(0, shake - dt * 2.2);
+  }
+ 
+  // ---- render --------------------------------------------------------------
+  function blockBottomY(index) { return groundScreenY - index * BLOCK_H + camOffset; }
+ 
+  function drawSky() {
+    // twilight gradient that lifts toward night as the tower climbs
+    const lift = Math.min(camOffset / 1400, 1);
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, mix("#070b1f", "#02030c", lift));
+    g.addColorStop(0.55, mix("#1b1740", "#0a0a22", lift));
+    g.addColorStop(1, mix("#3a2350", "#241036", lift));
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+ 
+    // faint stars, denser higher up
+    const n = 60;
+    for (let i = 0; i < n; i++) {
+      const sx = ((i * 9301 + 49297) % W);
+      const sy = ((i * 233 + camOffset * 0.15) % (H + 200)) - 100;
+      const tw = 0.25 + 0.35 * Math.abs(Math.sin(i + camOffset * 0.002));
+      ctx.fillStyle = `rgba(233,228,245,${tw * (0.3 + lift * 0.5)})`;
+      ctx.fillRect(sx, sy, 1.4, 1.4);
+    }
+    // warm horizon glow
+    const hg = ctx.createRadialGradient(W / 2, groundScreenY + 40, 10, W / 2, groundScreenY + 40, W * 0.7);
+    hg.addColorStop(0, "rgba(255,140,120,0.10)");
+    hg.addColorStop(1, "rgba(255,140,120,0)");
+    ctx.fillStyle = hg; ctx.fillRect(0, 0, W, H);
+  }
+ 
+  function drawSlab(x, w, bottomY, hue, opts = {}) {
+    const top = bottomY - BLOCK_H;
+    const light = opts.active ? 64 : 56;
+    const g = ctx.createLinearGradient(0, top, 0, bottomY);
+    g.addColorStop(0, `hsl(${hue} 72% ${light + 8}%)`);
+    g.addColorStop(1, `hsl(${hue} 70% ${light - 10}%)`);
+    if (opts.active) {
+      ctx.shadowColor = `hsl(${hue} 90% 65% / 0.55)`;
+      ctx.shadowBlur = 26;
+    }
+    ctx.fillStyle = g;
+    roundRect(x, top, w, BLOCK_H, 4); ctx.fill();
+    ctx.shadowBlur = 0;
+    // top highlight edge
+    ctx.fillStyle = `hsl(${hue} 80% ${light + 18}% / 0.85)`;
+    roundRect(x, top, w, 3, 2); ctx.fill();
+  }
+ 
+  function render() {
+    ctx.save();
+    if (shake > 0 && !reduceMotion) {
+      const s = shake * 8;
+      ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+    }
+    drawSky();
+ 
+    // placed tower
+    for (let i = 0; i < stack.length; i++) {
+      const b = stack[i], by = blockBottomY(i);
+      if (by < -BLOCK_H || by > H + BLOCK_H) continue;
+      drawSlab(b.x, b.w, by, b.hue);
+    }
+ 
+    // debris (sheared overhang)
+    for (const d of debris) {
+      ctx.save();
+      ctx.translate(d.x + d.w / 2, d.y - BLOCK_H / 2);
+      ctx.rotate(d.rot);
+      ctx.fillStyle = `hsl(${d.hue} 70% 52%)`;
+      roundRect(-d.w / 2, -BLOCK_H / 2, d.w, BLOCK_H, 3); ctx.fill();
+      ctx.restore();
+    }
+ 
+    // active (moving) block
+    if (active && phase === "playing") {
+      const by = blockBottomY(stack.length);
+      drawSlab(active.x, active.w, by, active.hue, { active: true });
+      // alignment guide ticks on the block below — reads the timing target
+      const prev = stack[stack.length - 1];
+      ctx.strokeStyle = "rgba(233,228,245,0.18)";
+      ctx.lineWidth = 1;
+      tick(prev.x); tick(prev.x + prev.w);
+    }
+ 
+    // perfect beam (signature reward)
+    if (beam > 0) {
+      const top = stack[stack.length - 1];
+      const cx = top.x + top.w / 2;
+      const g = ctx.createLinearGradient(cx, 0, cx, H);
+      g.addColorStop(0, `rgba(255,210,122,0)`);
+      g.addColorStop(0.5, `rgba(255,210,122,${0.22 * beam})`);
+      g.addColorStop(1, `rgba(255,210,122,0)`);
+      ctx.fillStyle = g; ctx.fillRect(cx - 16, 0, 32, H);
+    }
+ 
+    // freeze flash veil (signature)
+    if (flash > 0) {
+      ctx.fillStyle = `rgba(255,255,255,${flash * 0.16})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+ 
+    ctx.restore();
+    drawHUD();
+  }
+ 
+  function tick(px) {
+    const yb = blockBottomY(stack.length - 1) - BLOCK_H;
+    ctx.beginPath(); ctx.moveTo(px, yb - 10); ctx.lineTo(px, yb); ctx.stroke();
+  }
+ 
+  // ---- HUD: a stopwatch that runs while the world moves, freezes on stop ---
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  // Canvas ctx.font cannot read CSS vars — use a literal family stack.
+  const FONT = '"Space Mono", ui-monospace, "SF Mono", Menlo, monospace';
+  function drawHUD() {
+    ctx.textAlign = "center";
+    const m = Math.min(W, H);            // size everything off the short side
+ 
+    // stopwatch — the "time" you stop
+    const swSize = clamp(m * 0.055, 30, 52);
+    const t = watch.toFixed(2).padStart(5, "0");
+    ctx.fillStyle = watchFrozen ? "#ffd27a" : "#e9e4f5";
+    ctx.font = "700 " + swSize + "px " + FONT;
+    ctx.globalAlpha = watchFrozen ? 1 : 0.75;
+    ctx.fillText("⏱ " + t + "s", W / 2, swSize * 1.5);
+    ctx.globalAlpha = 1;
+ 
+    // score + label
+    const labelSize = clamp(m * 0.045, 22, 44);
+    const scoreSize = clamp(m * 0.18, 76, 168);
+    const labelY = H - m * 0.05;
+    const scoreY = labelY - labelSize - m * 0.02;
+    ctx.fillStyle = "#e9e4f5";
+    ctx.font = "700 " + scoreSize + "px " + FONT;
+    ctx.fillText(String(score), W / 2, scoreY);
+    ctx.fillStyle = "#8a82a8";
+    ctx.font = "400 " + labelSize + "px " + FONT;
+    ctx.fillText(best ? "BEST " + best : "HEIGHT", W / 2, labelY);
+ 
+    if (combo > 1) {
+      const cSize = clamp(m * 0.058, 32, 60);
+      ctx.fillStyle = "#ffd27a";
+      ctx.font = "700 " + cSize + "px " + FONT;
+      ctx.fillText("PERFECT ×" + combo, W / 2, activeScreenY - BLOCK_H - cSize);
+    }
+ 
+    if (phase === "ready") splash("TIMING STOP", "動く世界を、タップで止める。", "TAP / CLICK / SPACE");
+    if (phase === "over")  splash("STOPPED", "高さ " + score + " ／ 最高 " + best, "TAP TO RESTART");
+  }
+ 
+  function splash(title, sub, cta) {
+    const m = Math.min(W, H);
+    ctx.fillStyle = "rgba(7,11,31,0.62)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+ 
+    const titleSize = clamp(Math.min(m * 0.14, W / 7.2), 52, 132);
+    const subSize   = clamp(m * 0.05, 26, 48);
+    const ctaSize   = clamp(m * 0.05, 24, 44);
+    const cy = H * 0.40;
+ 
+    ctx.fillStyle = "#e9e4f5";
+    ctx.font = "700 " + titleSize + "px " + FONT;
+    ctx.fillText(title, W / 2, cy);
+    ctx.fillStyle = "#b9b2d4";
+    ctx.font = "400 " + subSize + "px " + FONT;
+    ctx.fillText(sub, W / 2, cy + titleSize * 0.9);
+    ctx.fillStyle = "#ffd27a";
+    ctx.font = "700 " + ctaSize + "px " + FONT;
+    const blink = 0.55 + 0.45 * Math.sin(performance.now() / 350);
+    ctx.globalAlpha = blink;
+    ctx.fillText(cta, W / 2, cy + titleSize * 0.9 + subSize * 2.4);
+    ctx.globalAlpha = 1;
+  }
+ 
+  // ---- helpers -------------------------------------------------------------
+  function roundRect(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function hex(c){return parseInt(c,16);}
+  function mix(a, b, t) {
+    const ar=hex(a.slice(1,3)),ag=hex(a.slice(3,5)),ab=hex(a.slice(5,7));
+    const br=hex(b.slice(1,3)),bg=hex(b.slice(3,5)),bb=hex(b.slice(5,7));
+    const r=Math.round(ar+(br-ar)*t),g=Math.round(ag+(bg-ag)*t),bl=Math.round(ab+(bb-ab)*t);
+    return `rgb(${r},${g},${bl})`;
+  }
+ 
+  // ---- input ---------------------------------------------------------------
+  let lock = false;
+  function act() {
+    if (lock) return; lock = true;
+    requestAnimationFrame(() => { lock = false; });
+    freeze();
+  }
+  cv.addEventListener("pointerdown", (e) => { e.preventDefault(); cv.focus(); act(); });
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "Enter" || e.code === "ArrowDown") { e.preventDefault(); act(); }
+  });
+  window.addEventListener("resize", resize);
+ 
+  // ---- loop ----------------------------------------------------------------
+  function frame(now) { update(now); render(); requestAnimationFrame(frame); }
+ 
+  resize();
+  reset();
+  requestAnimationFrame((t) => { last = t; frame(t); });
+})();
+</script>
+</body>
+</html>
+ 
